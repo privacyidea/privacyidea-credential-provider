@@ -78,6 +78,10 @@ HRESULT CCredentialProviderFilter::Filter(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpu
 			break;
 		case CPUS_CHANGE_PASSWORD:
 			return E_NOTIMPL;
+		case CPUS_PLAP:
+			// Not a logon. S_OK keeps this filter's result. Leave rgbAllow alone.
+			PIDebug("CPUS_PLAP is not filtered.");
+			return S_OK;
 		default:
 			return E_INVALIDARG;
 	}
