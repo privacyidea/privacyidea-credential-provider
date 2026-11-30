@@ -604,6 +604,11 @@ bool CCredential::AttemptStartPasskey()
 	std::string uv = _passkeyChallenge.value().userVerification;
 
 	const auto mode = SelectFIDOMode(uv, false);
+	if (StopIfFidoScanTimedOut())
+	{
+		_passkeyChallenge = std::nullopt;
+		return false;
+	}
 	SetMode(mode);
 
 	return true;
@@ -1239,6 +1244,10 @@ HRESULT CCredential::CommandLinkClicked(__in DWORD dwFieldID)
 		}
 
 		const auto mode = SelectFIDOMode(uv, offline);
+		if (StopIfFidoScanTimedOut())
+		{
+			return S_OK;
+		}
 		SetMode(mode);
 		if (mode == Mode::SEC_KEY_NO_DEVICE || mode == Mode::SEC_KEY_NO_PIN)
 		{
@@ -1442,11 +1451,24 @@ HRESULT CCredential::GetSerialization(
 				PIDebug("Moving to privacyIDEA step");
 				_modeSwitched = false;
 				_config->clearFields = false;
-				SetMode(continueWithFIDO ? SelectFIDOMode() : Mode::PRIVACYIDEA);
+				bool scanTimedOut = false;
+				if (!continueWithFIDO)
+				{
+					SetMode(Mode::PRIVACYIDEA);
+				}
+				else
+				{
+					const Mode mode = SelectFIDOMode();
+					scanTimedOut = StopIfFidoScanTimedOut();
+					if (!scanTimedOut)
+					{
+						SetMode(mode);
+					}
+				}
 				*pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
 				// For Mode::SEC_KEY_NO_DEVICE, Mode::SEC_KEY_NO_PIN or RDP (windows hello, also no PIN) we need to get to connect
 				// instantly to trigger the security key or windows hello on the source machine in case of RDP.
-				if (continueWithFIDO && (_config->IsModeOneOf(Mode::SEC_KEY_NO_DEVICE, Mode::SEC_KEY_NO_PIN) || _config->isRemoteSession))
+				if (continueWithFIDO && !scanTimedOut && (_config->IsModeOneOf(Mode::SEC_KEY_NO_DEVICE, Mode::SEC_KEY_NO_PIN) || _config->isRemoteSession))
 				{
 					_config->doAutoLogon = true;
 					_config->provider.pCredentialProviderEvents->CredentialsChanged(_config->provider.upAdviseContext);
@@ -1456,9 +1478,22 @@ HRESULT CCredential::GetSerialization(
 			else if (lastResponse && !lastResponse->challenges.empty() && _lastStatus == S_OK)
 			{
 				PIDebug("Another challenge was triggered, repeating privacyIDEA step");
-				SetMode(continueWithFIDO ? SelectFIDOMode() : Mode::PRIVACYIDEA);
+				bool scanTimedOut = false;
+				if (!continueWithFIDO)
+				{
+					SetMode(Mode::PRIVACYIDEA);
+				}
+				else
+				{
+					const Mode mode = SelectFIDOMode();
+					scanTimedOut = StopIfFidoScanTimedOut();
+					if (!scanTimedOut)
+					{
+						SetMode(mode);
+					}
+				}
 				*pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
-				if (continueWithFIDO && (_config->IsModeOneOf(Mode::SEC_KEY_NO_DEVICE, Mode::SEC_KEY_NO_PIN) || _config->isRemoteSession))
+				if (continueWithFIDO && !scanTimedOut && (_config->IsModeOneOf(Mode::SEC_KEY_NO_DEVICE, Mode::SEC_KEY_NO_PIN) || _config->isRemoteSession))
 				{
 					_config->doAutoLogon = true;
 					_config->provider.pCredentialProviderEvents->CredentialsChanged(_config->provider.upAdviseContext);
@@ -1800,8 +1835,35 @@ bool CCredential::IsRpIdAllowed(const std::string& rpId)
 	return false;
 }
 
+bool CCredential::StopIfFidoScanTimedOut()
+{
+	if (!_fidoScanTimedOut)
+	{
+		return false;
+	}
+	_fidoScanTimedOut = false;
+	_config->doAutoLogon = false;
+	_config->usePasskey = false;
+	_lastStatus = FIDO_DEVICE_ERR_TX;
+	if (_pCredProvCredentialEvents != nullptr)
+	{
+		const std::wstring message = PITranslate(TEXT_FIDO_ERR_TX);
+		_pCredProvCredentialEvents->SetFieldString(this, FID_SMALL_TEXT, message.c_str());
+		_pCredProvCredentialEvents->SetFieldState(this, FID_SMALL_TEXT, CPFS_DISPLAY_IN_SELECTED_TILE);
+	}
+	PIDebug("FIDO device scan timed out");
+	return true;
+}
+
 std::optional<FIDODevice> CCredential::GetPreferredFIDODevice()
 {
+	_fidoScanTimedOut = false;
+	if (FIDODevice::ScanInProgress())
+	{
+		_fidoScanTimedOut = true;
+		PIDebug("FIDO device scan is still running");
+		return std::nullopt;
+	}
 	// Check if Windows Hello should be used:
 	// We are in CredUI (UAC) mode AND the admin has not disabled the use of native Windows Hello
 	// We are in a Remote Session (RDP **must** use Hello platform to tunnel)
@@ -1823,6 +1885,12 @@ std::optional<FIDODevice> CCredential::GetPreferredFIDODevice()
 
 	// Pass 'false' for logging to avoid spamming the log file during polling loops
 	auto devices = FIDODevice::GetDevices(filterWindowsHello, false);
+	_fidoScanTimedOut = FIDODevice::LastScanTimedOut();
+	if (_fidoScanTimedOut)
+	{
+		PIDebug("FIDO device scan timed out");
+		return std::nullopt;
+	}
 
 	if (!devices.empty())
 	{
@@ -1881,7 +1949,23 @@ HRESULT CCredential::FIDOAuthentication(IQueryContinueWithStatus* pqcws)
 			_config->usePasskey = false;
 			return E_FAIL;
 		}
+		if (!dev && _fidoScanTimedOut)
+		{
+			PIDebug("FIDO device scan timed out");
+			_lastStatus = FIDO_DEVICE_ERR_TX;
+			_fidoScanTimedOut = false;
+			_config->usePasskey = false;
+			return E_FAIL;
+		}
 		const auto mode = SelectFIDOMode();
+		if (_fidoScanTimedOut)
+		{
+			_lastStatus = FIDO_DEVICE_ERR_TX;
+			_fidoScanTimedOut = false;
+			_config->usePasskey = false;
+			_config->doAutoLogon = false;
+			return E_FAIL;
+		}
 		if (mode != Mode::SEC_KEY_NO_PIN)
 		{
 			// Reset to get PIN input
@@ -1891,6 +1975,14 @@ HRESULT CCredential::FIDOAuthentication(IQueryContinueWithStatus* pqcws)
 	}
 
 	auto deviceOpt = GetPreferredFIDODevice();
+	if (_fidoScanTimedOut)
+	{
+		PIDebug("FIDO device scan timed out");
+		_lastStatus = FIDO_DEVICE_ERR_TX;
+		_fidoScanTimedOut = false;
+		_config->usePasskey = false;
+		return E_FAIL;
+	}
 
 	if (!deviceOpt.has_value())
 	{
@@ -2148,6 +2240,14 @@ HRESULT CCredential::FIDORegistration(IQueryContinueWithStatus* pqcws)
 	if (!dev && _fidoDeviceSearchCancelled)
 	{
 		PIDebug("FIDO2 device search cancelled by user");
+		SetMode(Mode::PRIVACYIDEA);
+		return E_FAIL;
+	}
+	if (!dev && _fidoScanTimedOut)
+	{
+		PIDebug("FIDO device scan timed out");
+		_lastStatus = FIDO_DEVICE_ERR_TX;
+		_fidoScanTimedOut = false;
 		SetMode(Mode::PRIVACYIDEA);
 		return E_FAIL;
 	}
@@ -2409,12 +2509,21 @@ std::optional<FIDODevice> CCredential::WaitForFIDODevice(IQueryContinueWithStatu
 		_pCredProvCredentialEvents->SetFieldInteractiveState(this, FID_USERNAME, CPFIS_DISABLED);
 	}
 
-	int tries = static_cast<int>(std::ceil(static_cast<double>(timeoutMs) / 200.0));
-
-	while (tries > 0)
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+	while (std::chrono::steady_clock::now() < deadline)
 	{
-		this_thread::sleep_for(chrono::milliseconds(200));
-		if (pqcws->QueryContinue() != S_OK)
+		auto slice = std::chrono::milliseconds(200);
+		const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+			deadline - std::chrono::steady_clock::now());
+		if (left < slice)
+		{
+			slice = left;
+		}
+		if (slice.count() > 0)
+		{
+			this_thread::sleep_for(slice);
+		}
+		if (pqcws != nullptr && pqcws->QueryContinue() != S_OK)
 		{
 			PIDebug("User cancelled device search");
 			_fidoDeviceSearchCancelled = true;
@@ -2422,13 +2531,16 @@ std::optional<FIDODevice> CCredential::WaitForFIDODevice(IQueryContinueWithStatu
 		}
 
 		auto dev = GetPreferredFIDODevice();
+		if (_fidoScanTimedOut)
+		{
+			PIDebug("FIDO device scan timed out");
+			return std::nullopt;
+		}
 		if (dev.has_value())
 		{
 			PIDebug("WaitForFIDODevice: Found " + dev->GetProduct());
 			return dev;
 		}
-
-		tries--;
 	}
 
 	// reaching this means tries hit 0

@@ -20,6 +20,12 @@
 #include <fido/es256.h>
 #include <memory>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <windows.h>
 #include <fido/credman.h>
 #include <iomanip>
 #include <sstream>
@@ -32,6 +38,14 @@
 
 
 constexpr size_t maxDevices = 64;
+constexpr DWORD kFidoDeviceScanTimeoutMs = 5000;
+
+namespace
+{
+	std::mutex g_fidoScanGate;
+	bool g_fidoScanBusy = false;
+	std::atomic<bool> g_lastFidoScanTimedOut{ false };
+}
 
 struct FidoDevDeleter
 {
@@ -531,49 +545,153 @@ std::optional<FIDODevice> FIDODevice::GetWinHello()
 	return foundDevice;
 }
 
+namespace
+{
+	std::vector<FIDODevice> GetDevicesBlocking(bool filterWindowsHello, bool log)
+	{
+		if (log)
+		{
+			PIDebug("Searching for connected FIDO devices, filterWindowsHello=" + std::to_string(filterWindowsHello));
+		}
+		fido_init(fidoFlags);
+		std::vector<FIDODevice> ret;
+		size_t ndevs = 0;
+		int res = FIDO_OK;
+		unique_fido_dev_info_t deviceList(fido_dev_info_new(maxDevices));
+
+		if (!deviceList)
+		{
+			PIError("fido_dev_info_new returned NULL");
+			return ret;
+		}
+
+		if ((res = fido_dev_info_manifest(deviceList.get(), maxDevices, &ndevs)) != FIDO_OK)
+		{
+			std::string fidoStrerr = fido_strerr(res);
+			PIError("fido_dev_info_manifest: " + fidoStrerr + " " + std::to_string(res));
+			return ret;
+		}
+
+		for (size_t i = 0; i < ndevs; i++)
+		{
+			const fido_dev_info_t* di = fido_dev_info_ptr(deviceList.get(), i);
+			FIDODevice dev(di);
+
+			if (dev.IsWinHello() && filterWindowsHello)
+			{
+				continue;
+			}
+			ret.push_back(dev);
+		}
+
+		if (log)
+		{
+			PIDebug("Found " + std::to_string(ret.size()) + " FIDO device(s)");
+		}
+
+		return ret;
+	}
+}
+
+bool FIDODevice::LastScanTimedOut()
+{
+	return g_lastFidoScanTimedOut.load();
+}
+
+bool FIDODevice::ScanInProgress()
+{
+	std::lock_guard<std::mutex> gate(g_fidoScanGate);
+	return g_fidoScanBusy;
+}
+
 std::vector<FIDODevice> FIDODevice::GetDevices(bool filterWindowsHello, bool log)
 {
-	if (log)
 	{
-		PIDebug("Searching for connected FIDO devices, filterWindowsHello=" + std::to_string(filterWindowsHello));
-	}
-	fido_init(fidoFlags);
-	std::vector<FIDODevice> ret;
-	size_t ndevs;
-	int res = FIDO_OK;
-	unique_fido_dev_info_t deviceList(fido_dev_info_new(maxDevices));
-
-	if (!deviceList)
-	{
-		PIError("fido_dev_info_new returned NULL");
-		return ret;
-	}
-
-	if ((res = fido_dev_info_manifest(deviceList.get(), maxDevices, &ndevs)) != FIDO_OK)
-	{
-		std::string fidoStrerr = fido_strerr(res);
-		PIError("fido_dev_info_manifest: " + fidoStrerr + " " + std::to_string(res));
-		return ret;
-	}
-
-	for (size_t i = 0; i < ndevs; i++)
-	{
-		const fido_dev_info_t* di = fido_dev_info_ptr(deviceList.get(), i);
-		FIDODevice dev(di);
-
-		if (dev.IsWinHello() && filterWindowsHello)
+		std::lock_guard<std::mutex> gate(g_fidoScanGate);
+		if (g_fidoScanBusy)
 		{
-			continue;
+			g_lastFidoScanTimedOut = true;
+			if (log)
+			{
+				PIDebug("FIDO device scan is still running. Not starting another.");
+			}
+			return {};
 		}
-		ret.push_back(dev);
+		g_fidoScanBusy = true;
 	}
 
-	if (log)
+	// The worker can outlive the tile. Pin the DLL so LogonUI cannot unmap it
+	// while libfido2 is still in the call. A scan that never returns keeps the
+	// pin until the process exits, and further scans stay refused.
+	HMODULE pinned = nullptr;
+	GetModuleHandleExW(
+		GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+		reinterpret_cast<LPCWSTR>(&FIDODevice::GetDevices),
+		&pinned);
+	(void)pinned;
+
+	struct ScanState
 	{
-		PIDebug("Found " + std::to_string(ret.size()) + " FIDO device(s)");
+		std::mutex mu;
+		std::condition_variable cv;
+		bool done = false;
+		std::vector<FIDODevice> devices;
+	};
+	auto state = std::make_shared<ScanState>();
+
+	try
+	{
+		std::thread([state, filterWindowsHello, log]()
+		{
+			std::vector<FIDODevice> devices;
+			try
+			{
+				devices = GetDevicesBlocking(filterWindowsHello, log);
+			}
+			catch (const std::exception& ex)
+			{
+				PIError(std::string("FIDO device scan failed: ") + ex.what());
+			}
+			catch (...)
+			{
+				PIError("FIDO device scan failed");
+			}
+
+			{
+				std::lock_guard<std::mutex> gate(g_fidoScanGate);
+				g_fidoScanBusy = false;
+			}
+			{
+				std::lock_guard<std::mutex> lock(state->mu);
+				state->devices = std::move(devices);
+				state->done = true;
+			}
+			state->cv.notify_one();
+		}).detach();
+	}
+	catch (...)
+	{
+		std::lock_guard<std::mutex> gate(g_fidoScanGate);
+		g_fidoScanBusy = false;
+		g_lastFidoScanTimedOut = true;
+		PIError("Could not start the FIDO device scan");
+		return {};
 	}
 
-	return ret;
+	std::unique_lock<std::mutex> lock(state->mu);
+	const bool finished = state->cv.wait_for(
+		lock,
+		std::chrono::milliseconds(kFidoDeviceScanTimeoutMs),
+		[&state]() { return state->done; });
+	if (!finished)
+	{
+		g_lastFidoScanTimedOut = true;
+		PIDebug("FIDO device scan did not answer within 5 seconds");
+		return {};
+	}
+
+	g_lastFidoScanTimedOut = false;
+	return std::move(state->devices);
 }
 
 FIDODevice::FIDODevice(const fido_dev_info_t* devinfo, bool log)

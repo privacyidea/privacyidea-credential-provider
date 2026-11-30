@@ -40,6 +40,10 @@ class FIDODevice
 {
 public:
 	static std::vector<FIDODevice> GetDevices(bool filterWindowsHello = true, bool log = true);
+	// True when the last GetDevices call gave up after 5 seconds.
+	// An empty list with this flag false means the scan finished and no device was present.
+	static bool LastScanTimedOut();
+	static bool ScanInProgress();
 	static std::optional<FIDODevice> GetWinHello();
 
 	FIDODevice(const fido_dev_info_t* devinfo, bool log = true);
