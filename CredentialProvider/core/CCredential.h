@@ -159,6 +159,7 @@ private:
 	bool IsRpIdAllowed(const std::string& rpId);
 
 	std::optional<FIDODevice> GetPreferredFIDODevice();
+	bool StopIfFidoScanTimedOut();
 
 	// Waits until a FIDO2 device is found or the search is cancelled. If the search is cancelled, an empty optional is returned
 	// and _fidoDeviceSearchCancelled is set to true.
@@ -184,6 +185,7 @@ private:
 	int _lastStatus = S_OK;
 	bool _privacyIDEASuccess = false;
 	bool _fidoDeviceSearchCancelled = false;
+	bool _fidoScanTimedOut = false;
 	bool _modeSwitched = false;
 	std::optional<FIDOSignRequest> _passkeyChallenge = std::nullopt;
 	bool _passkeyRegistrationFailed = false;
