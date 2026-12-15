@@ -150,6 +150,28 @@ HRESULT CCredential::Initialize(
 	// Otherwise, use the user and domain name from the provider.
 	wstring tmpUser, tmpDomain;
 	Utilities::SplitUserAndDomain(wstrUsername, tmpUser, tmpDomain);
+
+	// Issue #242: when the incoming serialization (e.g. RDP/NLA) carries a UPN with an alternative
+	// suffix AND a real domain, the UPN suffix must not replace that domain: an alternative UPN
+	// suffix is not a domain, so the Kerberos logon would fail with STATUS_LOGON_FAILURE.
+	// Resolve the UPN to DOMAIN\sAMAccountName via the directory instead. If the resolution fails
+	// (e.g. offline) or the username is not a UPN, the previous behaviour is kept unchanged.
+	if (!tmpDomain.empty() && !wstrDomainname.empty())
+	{
+		std::wstring resolved = ResolveUpnToNetBios(wstrUsername);
+		if (resolved != wstrUsername && resolved.find(L"\\") != std::wstring::npos)
+		{
+			wstring rUser, rDomain;
+			Utilities::SplitUserAndDomain(resolved, rUser, rDomain);
+			if (!rUser.empty() && !rDomain.empty())
+			{
+				PIDebug(L"UPN from provider resolved to " + resolved + L", keeping directory domain");
+				tmpUser = rUser;
+				tmpDomain = rDomain;
+			}
+		}
+	}
+
 	if (!tmpDomain.empty())
 	{
 		PIDebug(L"Username is in UPN format, using domain from username");
